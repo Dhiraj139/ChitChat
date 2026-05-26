@@ -6,4 +6,6 @@ dist
 .env.local
 .vite
 .partykit
+.wrangler
+.env.production
 

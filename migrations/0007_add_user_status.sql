@@ -10,5 +10,6 @@
 -- broadcast a dedicated "statusChanged" envelope — too chatty for the
 -- benefit.
 
-ALTER TABLE users ADD COLUMN status TEXT;
+-- ``status`` column is already declared in 0001_init_users.sql; only the
+-- timestamp needs to be added here.
 ALTER TABLE users ADD COLUMN status_updated_at INTEGER;

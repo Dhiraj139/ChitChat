@@ -4,13 +4,12 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -n web,party -c blue,magenta \"npm:dev:web\" \"npm:dev:party\"",
+    "dev": "concurrently -n web,worker -c blue,magenta \"npm:dev:web\" \"npm:dev:worker\"",
     "dev:web": "vite",
-    "dev:party": "partykit dev --port 1999",
-    "deploy:party": "partykit deploy",
-    "build": "tsc --noEmit && vite build",
+    "dev:worker": "wrangler dev --port 1999",
+    "build": "tsc --noEmit && tsc --noEmit -p party && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p party",
     "test": "vitest run",
     "test:watch": "vitest",
     "db:migrate:local": "wrangler d1 migrations apply chitchat-db --local",
@@ -52,6 +51,6 @@
     "typescript": "^5.7.2",
     "vite": "^5.4.11",
     "vitest": "^2.1.8",
-    "wrangler": "^3.99.0"
+    "wrangler": "^4.94.0"
   }
 }

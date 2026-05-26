@@ -1,27 +1,35 @@
 /**
- * ChitChat PartyKit relay + user registry + presence.
+ * ChitChat — Cloudflare Worker + Durable Object relay, registry, presence.
  *
- * One global room (``main``). Each client identifies on connect via the
- * ``phone`` query parameter.
+ * Ported from PartyKit to a native Cloudflare Workers + Durable Object
+ * stack because PartyKit Cloud does not (yet) expose D1 bindings. The
+ * URL surface is unchanged so the existing client (partysocket +
+ * backend-api.ts) keeps working without modification:
  *
- * Per-room state (Durable Object storage):
+ *   GET  /parties/main/main           (WebSocket upgrade)
+ *   ANY  /parties/main/main/api/...   (HTTP routes)
+ *
+ * The Worker entry routes every request to a singleton Durable Object
+ * instance named after the second URL segment (currently always
+ * ``"main"``) — this matches PartyKit's one-DO-per-room model.
+ *
+ * Per-room state (DO storage):
  *   ``inbox:<phone>``   → Envelope[]   queue for offline recipients
  *   ``user:<phone>``    → SenderProfile
  *   ``uid:<userId>``    → phone (secondary index)
  *   ``lastSeen:<phone>``→ number (ms; written on disconnect)
  *
- * Per-room in-memory state:
- *   ``phoneToConnId``   → live connections
- *   ``presenceSubs``    → connId → Set<phone>; whose presence each
- *                         connection wants to track. Server pushes
- *                         ``presence`` to a connection when any phone
- *                         in their sub-set comes online / offline.
+ * Per-connection state (WebSocket Hibernation API attachment):
+ *   ``{ phone, presenceSubs: string[] }``
+ *
+ * Per-room in-memory state (lost on hibernation — best-effort caches):
+ *   ``blockCache``  — sender↔recipient block lookups (refilled from D1)
  *
  * Envelope kinds: ``src/types.ts`` is the source of truth — keep this
  * file in sync.
  */
 
-import type * as Party from "partykit/server";
+import { DurableObject } from "cloudflare:workers";
 import {
   attachAttachmentToMessage as repoAttachToMessage,
   findAttachment as repoFindAttachment,
@@ -74,33 +82,15 @@ import {
   upsertUser,
 } from "./users-repo.js";
 
-/** Minimal subset of the R2Bucket API. Keeps the server file free of
- *  the full ``@cloudflare/workers-types`` R2Bucket import and lets us
- *  duck-type the binding at runtime. */
-interface R2Like {
-  put(
-    key: string,
-    body: ArrayBuffer | ReadableStream<Uint8Array>,
-    options?: { httpMetadata?: { contentType?: string } },
-  ): Promise<unknown>;
-  get(key: string): Promise<{
-    body: ReadableStream<Uint8Array> | null;
-    httpMetadata?: { contentType?: string };
-    size: number;
-  } | null>;
-}
-
-function getR2(room: Party.Room): R2Like | null {
-  const ctx = (room as unknown as { context?: Record<string, unknown> }).context;
-  const bucket = ctx?.["MEDIA"];
-  if (!bucket || typeof bucket !== "object") return null;
-  if (
-    typeof (bucket as { put?: unknown }).put !== "function" ||
-    typeof (bucket as { get?: unknown }).get !== "function"
-  ) {
-    return null;
-  }
-  return bucket as R2Like;
+/** Bindings declared in ``wrangler.toml``. */
+export interface Env {
+  DB: D1Database;
+  MEDIA: R2Bucket;
+  CHITCHAT_ROOM: DurableObjectNamespace<ChitChatRoom>;
+  JWT_SECRET?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  VAPID_SUBJECT?: string;
 }
 
 /** Hard cap on a single uploaded file. 10 MB. Matches the practical
@@ -119,29 +109,20 @@ const STATIC_OTP = "8520";
  *  set ``JWT_SECRET`` via ``wrangler secret put JWT_SECRET``. */
 const DEV_JWT_SECRET = "chitchat-dev-only-secret-not-for-prod-xxxxxxx";
 
-function jwtSecret(room: Party.Room): string {
-  // PartyKit exposes vars + secrets via ``room.context.vars``. Cast
-  // through unknown so we don't need a global types augmentation
-  // just for one optional secret.
-  const ctx = (room as unknown as { context?: { vars?: Record<string, string> } }).context;
-  const v = ctx?.vars?.["JWT_SECRET"];
+function jwtSecret(env: Env): string {
+  const v = env.JWT_SECRET;
   return typeof v === "string" && v.length >= 16 ? v : DEV_JWT_SECRET;
 }
 
-/** Resolve the VAPID key pair from PartyKit env. Both keys must be
- *  present + look right (base64url of correct length) — otherwise we
- *  return ``null`` and the push path quietly skips. The receiving
- *  client still gets the in-page chime if the tab is open. */
 interface VapidConfig {
   publicKey: string;
   privateKey: string;
   subject: string;
 }
-function vapidConfig(room: Party.Room): VapidConfig | null {
-  const ctx = (room as unknown as { context?: { vars?: Record<string, string> } }).context;
-  const pub = ctx?.vars?.["VAPID_PUBLIC_KEY"];
-  const priv = ctx?.vars?.["VAPID_PRIVATE_KEY"];
-  const subjectRaw = ctx?.vars?.["VAPID_SUBJECT"];
+function vapidConfig(env: Env): VapidConfig | null {
+  const pub = env.VAPID_PUBLIC_KEY;
+  const priv = env.VAPID_PRIVATE_KEY;
+  const subjectRaw = env.VAPID_SUBJECT;
   if (typeof pub !== "string" || pub.length < 80) return null;
   if (typeof priv !== "string" || priv.length < 40) return null;
   const subject =
@@ -154,29 +135,11 @@ function vapidConfig(room: Party.Room): VapidConfig | null {
 type Phone = string;
 type UserId = string;
 
-/** Pull the D1 binding off the Party room context if present. Returns
- *  ``null`` in environments where D1 isn't bound (local dev without
- *  Cloudflare account, unit tests, etc.) so the rest of the server can
- *  treat D1 access as optional. */
-function getD1(room: Party.Room): D1Like | null {
-  // PartyKit exposes bindings on ``room.context``. The exact field
-  // name comes from ``partykit.json``'s ``d1_databases[].binding``.
-  // We declared ``"DB"`` there.
-  const ctx = (room as unknown as { context?: Record<string, unknown> }).context;
-  const db = ctx?.["DB"];
-  if (!db || typeof db !== "object") return null;
-  // Duck-type check — must have ``prepare``.
-  if (typeof (db as { prepare?: unknown }).prepare !== "function") return null;
-  return db as D1Like;
-}
-
 interface SenderProfile {
   phone: Phone;
   userId: UserId;
   displayName: string;
   avatarSeed: string;
-  /** Phase 6 — user-set status text. Hitchhikes on register / message
-   *  envelopes so peers see fresh status next time they interact. */
   status?: string | null;
 }
 
@@ -228,6 +191,14 @@ type Envelope =
     }
   | { kind: "presenceSubscribe"; phones: Phone[] };
 
+/** Shape of the data we attach to each WebSocket via the Hibernation
+ *  API. ``presenceSubs`` is a snapshot of the phones the client wants
+ *  presence updates for; it's mutated via ``presenceSubscribe`` envelopes. */
+interface WsAttachment {
+  phone: Phone;
+  presenceSubs: Phone[];
+}
+
 function inboxKey(phone: Phone): string {
   return `inbox:${phone}`;
 }
@@ -240,144 +211,143 @@ function uidKey(userId: UserId): string {
 function lastSeenKey(phone: Phone): string {
   return `lastSeen:${phone}`;
 }
+function phoneTag(phone: Phone): string {
+  return `phone:${phone}`;
+}
 
-export default class ChitChatServer implements Party.Server {
-  private phoneToConnId = new Map<Phone, string>();
-  /** connId → set of phones that connection wants presence updates for. */
-  private presenceSubs = new Map<string, Set<Phone>>();
-  /** Phase 6 — in-memory block cache. Key is the (sender, recipient)
-   *  ordered pair; value is whether the pair is blocked in EITHER
-   *  direction. Lazily populated on the first lookup per pair, fully
-   *  invalidated on every block / unblock mutation. PartyKit's
-   *  single-instance-per-room-name model means this cache stays
-   *  coherent — if we ever shard rooms, swap to a pub/sub invalidate.
-   *  Cap entries by clearing on mutation so the map can't grow without
-   *  bound. */
+/* ────────────────────────────────────────────────────────────────────── *
+ * Worker entry: route /parties/:project/:room/... to the DO singleton.
+ * ────────────────────────────────────────────────────────────────────── */
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const url = new URL(req.url);
+    const m = url.pathname.match(/^\/parties\/[^/]+\/([^/]+)(\/.*)?$/);
+    if (!m || !m[1]) {
+      return new Response("not found", { status: 404 });
+    }
+    const roomName = m[1];
+    const id = env.CHITCHAT_ROOM.idFromName(roomName);
+    const stub = env.CHITCHAT_ROOM.get(id);
+    return stub.fetch(req);
+  },
+};
+
+/* ────────────────────────────────────────────────────────────────────── *
+ * Durable Object: one instance per room name (currently always "main").
+ * ────────────────────────────────────────────────────────────────────── */
+
+export class ChitChatRoom extends DurableObject<Env> {
+  /** Block-cache lives only in memory. Lost on hibernation; refilled
+   *  on demand from D1. Acceptable: it's a latency optimization, not a
+   *  source of truth. */
   private blockCache = new Map<string, boolean>();
 
-  constructor(readonly room: Party.Room) {}
-
-  private blockCacheKey(a: Phone, b: Phone): string {
-    return a < b ? `${a}::${b}` : `${b}::${a}`;
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
   }
 
-  /** Cached wrapper around ``isBlockedEither``. Hit on every inbound
-   *  message envelope, so D1 round-trips would compound — we cache the
-   *  bool until any block mutation invalidates everything. */
-  private async isPairBlocked(
-    db: D1Like | null,
-    a: Phone,
-    b: Phone,
-  ): Promise<boolean> {
-    if (!db || a === b) return false;
-    const key = this.blockCacheKey(a, b);
-    const cached = this.blockCache.get(key);
-    if (cached !== undefined) return cached;
-    const blocked = await isBlockedEither(db, a, b);
-    this.blockCache.set(key, blocked);
-    return blocked;
+  override async fetch(req: Request): Promise<Response> {
+    const upgrade = req.headers.get("Upgrade");
+    if (upgrade && upgrade.toLowerCase() === "websocket") {
+      return this.handleWebSocketUpgrade(req);
+    }
+    return this.handleHttp(req);
   }
 
-  private invalidateBlockCache(): void {
-    this.blockCache.clear();
-  }
+  /* ────────────────────────────── WebSocket ────────────────────────── */
 
-  async onConnect(
-    conn: Party.Connection,
-    ctx: Party.ConnectionContext,
-  ): Promise<void> {
-    const url = new URL(ctx.request.url);
-    // Phase 3: prefer ``?token=<jwt>`` over ``?phone=<phone>``. JWT
-    // verification gives us a server-issued, signature-checked
-    // identity; the legacy phone query is only honored as a
-    // backwards-compat path until Phase 7 cleanup. Browser WebSocket
-    // clients can't easily set Authorization headers, so the token
-    // travels in the query string.
+  private async handleWebSocketUpgrade(req: Request): Promise<Response> {
+    const url = new URL(req.url);
     const token = url.searchParams.get("token");
-    let phone: string | null = null;
+    let phone: Phone | null = null;
     if (token) {
       try {
-        const payload = await verifyAccessToken(token, jwtSecret(this.room));
+        const payload = await verifyAccessToken(token, jwtSecret(this.env));
         phone = payload.sub;
       } catch {
-        conn.close(1008, "Bad or expired token");
-        return;
+        return new Response("Bad or expired token", { status: 401 });
       }
     } else {
       phone = url.searchParams.get("phone");
     }
     if (!phone) {
-      conn.close(1008, "Missing ?token= (or legacy ?phone=) query param");
-      return;
+      return new Response("Missing ?token= (or legacy ?phone=) query param", {
+        status: 400,
+      });
     }
-    (conn as Party.Connection & { phone?: string }).phone = phone;
-    this.phoneToConnId.set(phone, conn.id);
 
-    // ── D1-backed inbox flush (Phase 2) ───────────────────────────
-    // Replaces the legacy DO-storage queue when D1 is bound. We send
-    // every message addressed to this phone where delivered_at is
-    // still null — the client's id-dedup will catch any it already
-    // has (via localStorage), and the client's auto-``delivered``
-    // receipt will flip the DB column so we don't resend next time.
-    const db = getD1(this.room);
+    // If a previous WebSocket exists for this phone, close it — last
+    // connect wins (matches the old PartyKit behavior where the second
+    // login bumped the first).
+    for (const existing of this.ctx.getWebSockets(phoneTag(phone))) {
+      try {
+        existing.close(1000, "replaced by newer connection");
+      } catch {
+        // already closing
+      }
+    }
+
+    const { 0: client, 1: server } = new WebSocketPair();
+    this.ctx.acceptWebSocket(server, [phoneTag(phone)]);
+    const attachment: WsAttachment = { phone, presenceSubs: [] };
+    server.serializeAttachment(attachment);
+
+    // Fire-and-forget the connect handler — we must return the upgrade
+    // response synchronously, but the side effects (flushing inbox,
+    // broadcasting presence) can run in the background.
+    this.ctx.waitUntil(this.onConnect(server, phone));
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private async onConnect(ws: WebSocket, phone: Phone): Promise<void> {
+    // ── D1-backed inbox flush ─────────────────────────────────────
+    const db = this.env.DB ?? null;
     if (db) {
       const undelivered = await repoListUndeliveredFor(db, phone);
       for (const msg of undelivered) {
         try {
-          conn.send(
-            JSON.stringify({ kind: "message", message: msg }),
-          );
+          ws.send(JSON.stringify({ kind: "message", message: msg }));
         } catch {
-          // Connection died mid-flush — leave the rows undelivered;
-          // they'll be picked up on the next connect.
           return;
         }
       }
     }
 
     // ── Legacy DO-inbox flush ────────────────────────────────────
-    // Drains anything queued before D1 was bound (or while D1 was
-    // unavailable). Removed in Phase 7 cleanup once we're confident
-    // D1 has settled.
-    const inbox = (await this.room.storage.get<Envelope[]>(inboxKey(phone))) ?? [];
+    const inbox =
+      (await this.ctx.storage.get<Envelope[]>(inboxKey(phone))) ?? [];
     if (inbox.length > 0) {
       for (const env of inbox) {
         try {
-          conn.send(JSON.stringify(env));
+          ws.send(JSON.stringify(env));
         } catch {
           return;
         }
       }
-      await this.room.storage.delete(inboxKey(phone));
+      await this.ctx.storage.delete(inboxKey(phone));
     }
 
     // Tell anyone subscribed to OUR presence that we're online.
     this.broadcastPresence({ kind: "presence", phone, online: true });
   }
 
-  async onClose(conn: Party.Connection): Promise<void> {
-    const phone = (conn as Party.Connection & { phone?: string }).phone;
-    if (phone && this.phoneToConnId.get(phone) === conn.id) {
-      this.phoneToConnId.delete(phone);
-      this.presenceSubs.delete(conn.id);
-      const lastSeen = Date.now();
-      await this.room.storage.put(lastSeenKey(phone), lastSeen);
-      // D1 write-through — same value, persistent across DO churn.
-      await stampLastSeen(getD1(this.room), phone);
-      this.broadcastPresence({ kind: "presence", phone, online: false, lastSeen });
-    }
-  }
+  override async webSocketMessage(
+    ws: WebSocket,
+    message: string | ArrayBuffer,
+  ): Promise<void> {
+    if (typeof message !== "string") return;
+    const attach = (ws.deserializeAttachment() as WsAttachment | null) ?? null;
+    const senderPhone = attach?.phone;
 
-  async onMessage(payload: string, sender: Party.Connection): Promise<void> {
     let env: Envelope;
     try {
-      env = JSON.parse(payload) as Envelope;
+      env = JSON.parse(message) as Envelope;
     } catch {
       return;
     }
     if (!isValidEnvelope(env)) return;
-
-    const senderPhone = (sender as Party.Connection & { phone?: string }).phone;
 
     // ── Registry RPCs ─────────────────────────────────────────────────
     if (env.kind === "register") {
@@ -385,11 +355,11 @@ export default class ChitChatServer implements Party.Server {
       return;
     }
     if (env.kind === "search") {
-      await this.handleSearch(env, sender);
+      await this.handleSearch(env, ws);
       return;
     }
     if (env.kind === "presenceSubscribe") {
-      await this.handlePresenceSubscribe(env, sender);
+      await this.handlePresenceSubscribe(env, ws);
       return;
     }
 
@@ -401,34 +371,21 @@ export default class ChitChatServer implements Party.Server {
     if (env.kind === "delete" && senderPhone && env.from !== senderPhone) return;
     if (env.kind === "receipt" && senderPhone && env.from !== senderPhone) return;
 
-    // ── Block enforcement (Phase 6) ───────────────────────────────
-    // Drop ``message`` envelopes when EITHER party has blocked the
-    // other. Silent drop — no error response, the blocked party can't
-    // tell whether the message landed in the void or just hasn't been
-    // read yet. Only ``message`` is enforced; typing / reactions /
-    // edits / deletes pass through (graceful-degrade — they reference
-    // messages that were never delivered, so the receiving client
-    // ignores them anyway). Receipts come from the recipient TO the
-    // sender so they don't trigger the block — they confirm an
-    // un-blocked direction.
+    // ── Block enforcement ───────────────────────────────────────────
     if (env.kind === "message") {
-      const db = getD1(this.room);
-      const blocked = await this.isPairBlocked(db, env.message.from, env.message.to);
+      const blocked = await this.isPairBlocked(
+        this.env.DB ?? null,
+        env.message.from,
+        env.message.to,
+      );
       if (blocked) return;
     }
 
-    // ── D1 write-through path (Phase 2) ────────────────────────────
-    // Persist before routing so a worker crash mid-handler still leaves
-    // the message in durable storage. The repo functions are no-ops
-    // when D1 isn't bound, so the legacy in-memory + DO-inbox path
-    // continues to work unchanged.
-    const db = getD1(this.room);
+    // ── D1 write-through path ──────────────────────────────────────
+    const db = this.env.DB ?? null;
     if (db) {
       if (env.kind === "message") {
         await repoInsertMessage(db, env.message);
-        // Phase 4: link any attachments to this message so the orphan
-        // sweeper doesn't garbage-collect them. Attachment ids come
-        // from the client's earlier ``POST /api/attachments`` calls.
         const atts = (env.message as { attachments?: { id?: string }[] }).attachments;
         if (Array.isArray(atts)) {
           for (const att of atts) {
@@ -478,12 +435,14 @@ export default class ChitChatServer implements Party.Server {
     else if (env.kind === "receipt") toPhone = env.to;
     if (!toPhone) return;
 
-    const targetConnId = this.phoneToConnId.get(toPhone);
-    if (targetConnId) {
-      const targetConn = this.room.getConnection(targetConnId);
-      if (targetConn) {
-        targetConn.send(JSON.stringify(env));
+    const targetSockets = this.ctx.getWebSockets(phoneTag(toPhone));
+    if (targetSockets.length > 0) {
+      const target = targetSockets[0]!;
+      try {
+        target.send(JSON.stringify(env));
         return;
+      } catch {
+        // fall through to inbox queue
       }
     }
 
@@ -495,20 +454,13 @@ export default class ChitChatServer implements Party.Server {
       env.kind === "delete"
     ) {
       const inbox =
-        (await this.room.storage.get<Envelope[]>(inboxKey(toPhone))) ?? [];
+        (await this.ctx.storage.get<Envelope[]>(inboxKey(toPhone))) ?? [];
       inbox.push(env);
       const capped = inbox.slice(-200);
-      await this.room.storage.put(inboxKey(toPhone), capped);
+      await this.ctx.storage.put(inboxKey(toPhone), capped);
     }
-    // ``typing``, ``receipt``, ``presence`` are ephemeral — never queue.
 
-    // ── Web Push fan-out (Phase 5) ────────────────────────────────
-    // Only for ``message`` envelopes — edits / deletes / reactions
-    // don't warrant a "wake the user's phone" buzz. The check is
-    // ``!phoneToConnId.has(toPhone)`` (which we already know is true
-    // inside this branch — we're here precisely because there was no
-    // live socket). Fire-and-forget; we don't await so message
-    // routing latency isn't bound to the push service round-trip.
+    // ── Web Push fan-out ───────────────────────────────────────────
     if (env.kind === "message" && db) {
       this.firePushForOfflineRecipient(toPhone, db).catch(() => {
         /* push is best-effort; swallow */
@@ -516,64 +468,51 @@ export default class ChitChatServer implements Party.Server {
     }
   }
 
-  /** Fan a payload-less push to every device this phone has registered.
-   *  Best-effort: VAPID config missing → silent skip. Push service
-   *  returns 410 → delete the dead subscription. */
-  private async firePushForOfflineRecipient(
-    toPhone: string,
-    db: D1Like,
+  override async webSocketClose(
+    ws: WebSocket,
+    _code: number,
+    _reason: string,
+    _wasClean: boolean,
   ): Promise<void> {
-    const vapid = vapidConfig(this.room);
-    if (!vapid) return;
-    const subs = await listSubscriptionsForPhone(db, toPhone);
-    if (subs.length === 0) return;
-    // Parallel — push services are independent endpoints. Each call
-    // is bounded by its own timeout inside ``sendPush``.
-    await Promise.all(
-      subs.map(async (s) => {
-        const r = await sendPush(s.endpoint, vapid.publicKey, vapid.privateKey, vapid.subject);
-        if (r.ok) {
-          await touchPushSubscription(db, s.endpoint);
-        } else if (r.gone) {
-          await deletePushSubscription(db, s.endpoint);
-        }
-        // Non-gone failures (5xx, 429) are dropped — the push service
-        // will eventually retry on its own or the next inbound
-        // message gives us another shot.
-      }),
-    );
+    const attach = (ws.deserializeAttachment() as WsAttachment | null) ?? null;
+    const phone = attach?.phone;
+    if (!phone) return;
+    // Only mark offline if this socket is the current one for the phone
+    // (a replace-by-newer-connection close fires for the *old* ws while
+    // the new one already holds the tag — checking ``length === 0`` keeps
+    // the "online" signal honest).
+    const remaining = this.ctx.getWebSockets(phoneTag(phone)).filter((s) => s !== ws);
+    if (remaining.length === 0) {
+      const lastSeen = Date.now();
+      await this.ctx.storage.put(lastSeenKey(phone), lastSeen);
+      await stampLastSeen(this.env.DB ?? null, phone);
+      this.broadcastPresence({ kind: "presence", phone, online: false, lastSeen });
+    }
   }
 
-  /* ──────────────────────────────────────────────────────────────────
-   * HTTP routes (Phase 2)
-   *
-   * The same Worker that handles WebSocket connections also serves
-   * REST endpoints under ``/parties/main/main/api/*``. PartyKit calls
-   * this method for any non-upgrade HTTP request to the room URL.
-   *
-   * AUTH (Phase 3): authenticated routes require a Bearer JWT in the
-   * ``Authorization`` header. Returns 401 if missing / malformed /
-   * expired. Legacy ``?phone=`` fallback is still accepted on read
-   * routes for migration; will be removed in Phase 7 cleanup.
-   * ────────────────────────────────────────────────────────────── */
+  override async webSocketError(_ws: WebSocket, _err: unknown): Promise<void> {
+    // Hibernation invokes webSocketClose right after this — let that
+    // handler do the cleanup.
+  }
 
-  async onRequest(req: Party.Request): Promise<Response> {
+  /* ───────────────────────────── HTTP routes ───────────────────────── */
+
+  private async handleHttp(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const prefixMatch = url.pathname.match(/^\/parties\/[^/]+\/[^/]+(.*)$/);
     const route = prefixMatch?.[1] ?? url.pathname;
     const cors: HeadersInit = {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization",
     };
     if (req.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: cors });
     }
 
-    const db = getD1(this.room);
-    const secret = jwtSecret(this.room);
+    const db = this.env.DB ?? null;
+    const secret = jwtSecret(this.env);
 
-    // ── Auth routes (no token required) ──────────────────────────
     if (req.method === "POST" && route === "/api/auth/verify-otp") {
       return this.handleVerifyOtp(req, db, secret, cors);
     }
@@ -584,9 +523,6 @@ export default class ChitChatServer implements Party.Server {
       return this.handleLogout(req, db, cors);
     }
 
-    // ── Authenticated read routes ────────────────────────────────
-    // Read identity from the Authorization header first; fall back
-    // to ``?phone=`` query for Phase 2 clients during migration.
     const authedPhone = await this.identifyRequest(req, url, secret);
 
     if (req.method === "GET" && route === "/api/messages/recent") {
@@ -612,26 +548,19 @@ export default class ChitChatServer implements Party.Server {
       return json({ messages: rows }, 200, cors);
     }
 
-    // ── Attachments (Phase 4) ─────────────────────────────────────
     if (req.method === "POST" && route === "/api/attachments") {
       if (!authedPhone) return json({ error: "unauthenticated" }, 401, cors);
       return this.handleAttachmentUpload(req, db, authedPhone, cors);
     }
     if (req.method === "GET") {
-      // /api/attachments/<id>/blob — proxy-stream from R2.
       const m = route.match(/^\/api\/attachments\/([a-zA-Z0-9_-]+)\/blob$/);
       if (m?.[1]) {
         return this.handleAttachmentDownload(m[1], db, cors);
       }
     }
 
-    // ── Push subscriptions (Phase 5) ──────────────────────────────
-    // ``GET /api/push/public-key`` is unauthenticated so the client
-    // can pull the VAPID public key during the subscribe flow without
-    // needing a token yet (it's harmless to expose — the public key
-    // is by definition public).
     if (req.method === "GET" && route === "/api/push/public-key") {
-      const vapid = vapidConfig(this.room);
+      const vapid = vapidConfig(this.env);
       if (!vapid) return json({ error: "push not configured" }, 503, cors);
       return json({ publicKey: vapid.publicKey }, 200, cors);
     }
@@ -644,7 +573,6 @@ export default class ChitChatServer implements Party.Server {
       return this.handlePushUnsubscribe(req, db, cors);
     }
 
-    // ── Sessions list / revoke (Phase 6) ──────────────────────────
     if (req.method === "GET" && route === "/api/sessions") {
       if (!authedPhone) return json({ error: "unauthenticated" }, 401, cors);
       return this.handleSessionsList(db, authedPhone, cors);
@@ -654,7 +582,6 @@ export default class ChitChatServer implements Party.Server {
       return this.handleSessionRevoke(req, db, authedPhone, cors);
     }
 
-    // ── Block list / mutate (Phase 6) ─────────────────────────────
     if (req.method === "GET" && route === "/api/blocks") {
       if (!authedPhone) return json({ error: "unauthenticated" }, 401, cors);
       return this.handleBlocksList(db, authedPhone, cors);
@@ -671,7 +598,6 @@ export default class ChitChatServer implements Party.Server {
       }
     }
 
-    // ── Profile status (Phase 6) ──────────────────────────────────
     if (req.method === "POST" && route === "/api/profile/status") {
       if (!authedPhone) return json({ error: "unauthenticated" }, 401, cors);
       return this.handleStatusUpdate(req, db, authedPhone, cors);
@@ -684,11 +610,59 @@ export default class ChitChatServer implements Party.Server {
     return new Response("not found", { status: 404, headers: cors });
   }
 
-  /** GET /api/sessions — list active sessions for the calling phone.
-   *  ``refreshHash`` is the row's PK and is safe to expose: it's a
-   *  one-way digest of the actual refresh token, so leaking it doesn't
-   *  enable impersonation. The client uses it as the identifier when
-   *  revoking a row. */
+  /* ───────────────────────── Block-cache helpers ───────────────────── */
+
+  private blockCacheKey(a: Phone, b: Phone): string {
+    return a < b ? `${a}::${b}` : `${b}::${a}`;
+  }
+
+  private async isPairBlocked(
+    db: D1Like | null,
+    a: Phone,
+    b: Phone,
+  ): Promise<boolean> {
+    if (!db || a === b) return false;
+    const key = this.blockCacheKey(a, b);
+    const cached = this.blockCache.get(key);
+    if (cached !== undefined) return cached;
+    const blocked = await isBlockedEither(db, a, b);
+    this.blockCache.set(key, blocked);
+    return blocked;
+  }
+
+  private invalidateBlockCache(): void {
+    this.blockCache.clear();
+  }
+
+  /* ───────────────────────── Push fan-out ──────────────────────────── */
+
+  private async firePushForOfflineRecipient(
+    toPhone: Phone,
+    db: D1Like,
+  ): Promise<void> {
+    const vapid = vapidConfig(this.env);
+    if (!vapid) return;
+    const subs = await listSubscriptionsForPhone(db, toPhone);
+    if (subs.length === 0) return;
+    await Promise.all(
+      subs.map(async (s) => {
+        const r = await sendPush(
+          s.endpoint,
+          vapid.publicKey,
+          vapid.privateKey,
+          vapid.subject,
+        );
+        if (r.ok) {
+          await touchPushSubscription(db, s.endpoint);
+        } else if (r.gone) {
+          await deletePushSubscription(db, s.endpoint);
+        }
+      }),
+    );
+  }
+
+  /* ───────────────────────── HTTP handler bodies ───────────────────── */
+
   private async handleSessionsList(
     db: D1Like | null,
     phone: string,
@@ -706,11 +680,8 @@ export default class ChitChatServer implements Party.Server {
     return json({ sessions }, 200, cors);
   }
 
-  /** POST /api/sessions/revoke — body: { refreshHash }. Refuses if
-   *  the hash belongs to a different phone (404, so the caller can't
-   *  enumerate other users' sessions). */
   private async handleSessionRevoke(
-    req: Party.Request,
+    req: Request,
     db: D1Like | null,
     phone: string,
     cors: HeadersInit,
@@ -730,7 +701,6 @@ export default class ChitChatServer implements Party.Server {
     return json({ ok: true }, 200, cors);
   }
 
-  /** GET /api/blocks — list every phone the caller has blocked. */
   private async handleBlocksList(
     db: D1Like | null,
     phone: string,
@@ -741,11 +711,8 @@ export default class ChitChatServer implements Party.Server {
     return json({ blocks: rows }, 200, cors);
   }
 
-  /** POST /api/blocks — body: { phone: <phone to block> }. Idempotent
-   *  add. Invalidates the in-memory block cache so the next message
-   *  envelope picks up the new state. */
   private async handleBlockAdd(
-    req: Party.Request,
+    req: Request,
     db: D1Like | null,
     blocker: string,
     cors: HeadersInit,
@@ -768,8 +735,6 @@ export default class ChitChatServer implements Party.Server {
     return json({ ok: true }, 200, cors);
   }
 
-  /** DELETE /api/blocks/:phone — remove the block. URL-encoded phone
-   *  since ``+`` is a reserved URL char. */
   private async handleBlockRemove(
     blocked: string,
     db: D1Like | null,
@@ -782,11 +747,8 @@ export default class ChitChatServer implements Party.Server {
     return json({ ok: true }, 200, cors);
   }
 
-  /** POST /api/profile/status — body: { status: string }. Clamps to 80
-   *  chars, treats empty as a clear. Echoes the stored value back so
-   *  the client UI can show the trimmed result. */
   private async handleStatusUpdate(
-    req: Party.Request,
+    req: Request,
     db: D1Like | null,
     phone: string,
     cors: HeadersInit,
@@ -805,9 +767,6 @@ export default class ChitChatServer implements Party.Server {
     return json({ ok: r.ok, status: r.status }, 200, cors);
   }
 
-  /** GET /api/profile/me — return the caller's current profile,
-   *  including status. Used by the client on sign-in to hydrate the
-   *  status field after a clean install. */
   private async handleProfileMe(
     db: D1Like | null,
     phone: string,
@@ -832,17 +791,8 @@ export default class ChitChatServer implements Party.Server {
     );
   }
 
-  /** POST /api/push/subscribe
-   *
-   *  Body: { endpoint, keys: { p256dh, auth } }
-   *  Returns: { ok: true }
-   *
-   *  Idempotent — repeat subscribes with the same ``endpoint`` overwrite
-   *  the keys + bump ``last_used_at``. We use the ``Authorization`` JWT
-   *  to derive the phone so a malicious client can't subscribe FROM one
-   *  account TO another's pushes. */
   private async handlePushSubscribe(
-    req: Party.Request,
+    req: Request,
     db: D1Like | null,
     phone: string,
     cors: HeadersInit,
@@ -875,17 +825,8 @@ export default class ChitChatServer implements Party.Server {
     return json({ ok: true }, 200, cors);
   }
 
-  /** POST /api/push/unsubscribe
-   *
-   *  Body: { endpoint }
-   *  Returns: { ok: true }
-   *
-   *  Called by the client on sign-out (or if the user revokes Notification
-   *  permission). The endpoint is the identifier; we don't bother
-   *  verifying the JWT matches the row's phone because deleting a stale
-   *  subscription is a no-op in either direction. */
   private async handlePushUnsubscribe(
-    req: Party.Request,
+    req: Request,
     db: D1Like | null,
     cors: HeadersInit,
   ): Promise<Response> {
@@ -903,21 +844,13 @@ export default class ChitChatServer implements Party.Server {
     return json({ ok: true }, 200, cors);
   }
 
-  /** POST /api/attachments  (multipart/form-data, field name "file")
-   *
-   *  Stores the upload in R2 under sha256(bytes) — content-addressed
-   *  storage means identical uploads dedupe automatically. Writes an
-   *  attachment row keyed by a fresh nanoid. Returns a wire-shape
-   *  ``Attachment`` matching ``src/types.ts`` so the client can
-   *  embed it directly in the next message envelope.
-   */
   private async handleAttachmentUpload(
-    req: Party.Request,
+    req: Request,
     db: D1Like | null,
     uploader: string,
     cors: HeadersInit,
   ): Promise<Response> {
-    const r2 = getR2(this.room);
+    const r2 = this.env.MEDIA ?? null;
     if (!r2) {
       return json({ error: "media storage not configured" }, 503, cors);
     }
@@ -927,10 +860,18 @@ export default class ChitChatServer implements Party.Server {
     } catch {
       return json({ error: "expected multipart/form-data" }, 400, cors);
     }
-    const file = form.get("file");
-    if (!(file instanceof File) && !(file instanceof Blob)) {
+    const fileEntry = form.get("file");
+    // Workers-types FormDataEntryValue is `File | string | null`. Duck-type
+    // on ``arrayBuffer`` to filter out string entries without depending on
+    // the global ``File``/``Blob`` constructor visibility in workers-types.
+    if (
+      !fileEntry ||
+      typeof fileEntry === "string" ||
+      typeof (fileEntry as { arrayBuffer?: unknown }).arrayBuffer !== "function"
+    ) {
       return json({ error: "missing file field" }, 400, cors);
     }
+    const file = fileEntry as Blob & { name?: string };
     if (file.size > ATTACH_MAX_BYTES) {
       return json(
         { error: `file too large (max ${ATTACH_MAX_BYTES} bytes)` },
@@ -939,14 +880,13 @@ export default class ChitChatServer implements Party.Server {
       );
     }
     const bytes = await file.arrayBuffer();
-    // Content-address: sha256 of the bytes.
     const digest = await crypto.subtle.digest("SHA-256", bytes);
     const r2Key = Array.from(new Uint8Array(digest), (b) =>
       b.toString(16).padStart(2, "0"),
     ).join("");
 
     const mime = file.type || "application/octet-stream";
-    const name = (file as File).name ?? null;
+    const name = file.name ?? null;
     const kind: "image" | "file" = mime.startsWith("image/") ? "image" : "file";
 
     await r2.put(r2Key, bytes, { httpMetadata: { contentType: mime } });
@@ -962,8 +902,6 @@ export default class ChitChatServer implements Party.Server {
       r2Key,
     });
 
-    // Wire-shape: matches ``src/types.ts`` Attachment with the new
-    // ``url`` field (relative; the client resolves against PARTY_HOST).
     const url = `/parties/main/main/api/attachments/${attachmentId}/blob`;
     return json(
       {
@@ -979,18 +917,12 @@ export default class ChitChatServer implements Party.Server {
     );
   }
 
-  /** GET /api/attachments/<id>/blob — stream bytes from R2.
-   *
-   *  Sets ``Cache-Control: private, max-age=300`` so the browser
-   *  caches the response for 5 min. Cloudflare's CDN also caches in
-   *  front of the Worker for any URL pattern returning ``Cache-Control``.
-   */
   private async handleAttachmentDownload(
     id: string,
     db: D1Like | null,
     cors: HeadersInit,
   ): Promise<Response> {
-    const r2 = getR2(this.room);
+    const r2 = this.env.MEDIA ?? null;
     if (!r2) return new Response("media storage not configured", { status: 503 });
     const row = await repoFindAttachment(db, id);
     if (!row) return new Response("not found", { status: 404, headers: cors });
@@ -1009,12 +941,8 @@ export default class ChitChatServer implements Party.Server {
     });
   }
 
-  /** Resolve the requesting user's phone from the Authorization header
-   *  (preferred) or the ``?phone=`` query (legacy fallback). Returns
-   *  null when neither is present / valid — caller turns that into a
-   *  401 response. */
   private async identifyRequest(
-    req: Party.Request,
+    req: Request,
     url: URL,
     secret: string,
   ): Promise<string | null> {
@@ -1029,19 +957,11 @@ export default class ChitChatServer implements Party.Server {
         return null;
       }
     }
-    // Legacy fallback — Phase 7 removes this branch.
     return url.searchParams.get("phone");
   }
 
-  /** POST /api/auth/verify-otp
-   *
-   *  Body: { phone, otp }
-   *  Returns: { token, refreshToken, expiresIn, refreshExpiresAt }
-   *
-   *  Static-OTP backend. Swap this single function to call Twilio
-   *  Verify / Firebase Phone Auth when you're ready for real SMS. */
   private async handleVerifyOtp(
-    req: Party.Request,
+    req: Request,
     db: D1Like | null,
     secret: string,
     cors: HeadersInit,
@@ -1075,7 +995,6 @@ export default class ChitChatServer implements Party.Server {
       {
         token,
         refreshToken: refreshRaw,
-        // Access tokens expire in 15 min (matches signAccessToken).
         expiresIn: 15 * 60,
         refreshExpiresAt: session.expiresAt,
       },
@@ -1084,17 +1003,8 @@ export default class ChitChatServer implements Party.Server {
     );
   }
 
-  /** POST /api/auth/refresh
-   *
-   *  Body: { refreshToken }
-   *  Returns: { token, expiresIn }
-   *
-   *  Swaps a valid refresh token for a fresh access token. Does NOT
-   *  rotate the refresh token — keeps things simple; tradeoff is that
-   *  if the refresh token leaks, the attacker can mint access tokens
-   *  until ``revokeSession`` is called or the 30-day window closes. */
   private async handleRefresh(
-    req: Party.Request,
+    req: Request,
     db: D1Like | null,
     secret: string,
     cors: HeadersInit,
@@ -1118,16 +1028,8 @@ export default class ChitChatServer implements Party.Server {
     return json({ token, expiresIn: 15 * 60 }, 200, cors);
   }
 
-  /** POST /api/auth/logout
-   *
-   *  Body: { refreshToken }
-   *  Returns: { ok: true }
-   *
-   *  Revokes the refresh token. The current access token remains
-   *  valid until its 15-min TTL — acceptable tradeoff: short window,
-   *  no need for a token denylist. */
   private async handleLogout(
-    req: Party.Request,
+    req: Request,
     db: D1Like | null,
     cors: HeadersInit,
   ): Promise<Response> {
@@ -1144,7 +1046,7 @@ export default class ChitChatServer implements Party.Server {
     return json({ ok: true }, 200, cors);
   }
 
-  /* ─────────────────────────────────────────────────────────────── */
+  /* ───────────────────────── Registry / search / presence ──────────── */
 
   private async handleRegister(
     env: Extract<Envelope, { kind: "register" }>,
@@ -1154,13 +1056,7 @@ export default class ChitChatServer implements Party.Server {
     if (env.profile.phone !== senderPhone) return;
     const userId = env.profile.userId.toLowerCase();
 
-    // ── D1 write-through path (Phase 1) ────────────────────────────
-    // If the database is bound, D1 is the canonical store; the DO
-    // storage below is the legacy fallback we keep alive until Phase
-    // 7 cleanup. If D1 refuses the upsert (userId already claimed by
-    // another phone), the DO write is also skipped — first-claim
-    // wins consistently across both stores.
-    const db = getD1(this.room);
+    const db = this.env.DB ?? null;
     if (db) {
       const result = await upsertUser(db, {
         phone: env.profile.phone,
@@ -1171,30 +1067,27 @@ export default class ChitChatServer implements Party.Server {
       if (!result.ok && result.conflict) return;
     }
 
-    // ── DO storage fallback (legacy) ──────────────────────────────
-    const claimedBy = await this.room.storage.get<string>(uidKey(userId));
+    const claimedBy = await this.ctx.storage.get<string>(uidKey(userId));
     if (claimedBy && claimedBy !== senderPhone) return;
-    const existing = await this.room.storage.get<SenderProfile>(userKey(senderPhone));
+    const existing = await this.ctx.storage.get<SenderProfile>(userKey(senderPhone));
     if (existing && existing.userId.toLowerCase() !== userId) {
-      await this.room.storage.delete(uidKey(existing.userId.toLowerCase()));
+      await this.ctx.storage.delete(uidKey(existing.userId.toLowerCase()));
     }
-    await this.room.storage.put(userKey(senderPhone), env.profile);
-    await this.room.storage.put(uidKey(userId), senderPhone);
+    await this.ctx.storage.put(userKey(senderPhone), env.profile);
+    await this.ctx.storage.put(uidKey(userId), senderPhone);
   }
 
   private async handleSearch(
     env: Extract<Envelope, { kind: "search" }>,
-    sender: Party.Connection,
+    sender: WebSocket,
   ): Promise<void> {
     const normalized = env.userId.trim().toLowerCase();
     let user: SenderProfile | null = null;
 
-    // ── Read-first: D1, then DO fallback ────────────────────────────
-    const db = getD1(this.room);
+    const db = this.env.DB ?? null;
     if (db && normalized) {
       const row = await findUserByUserId(db, normalized);
       if (row) {
-        // D1 row → SenderProfile (the wire shape).
         user = {
           phone: row.phone,
           userId: row.userId,
@@ -1204,14 +1097,10 @@ export default class ChitChatServer implements Party.Server {
       }
     }
 
-    // Fall back to DO storage if D1 didn't find the user (typically
-    // because D1 isn't bound, OR the user signed up before the D1
-    // migration). Both stores converge over time; this path goes away
-    // in Phase 7.
     if (!user && normalized) {
-      const phone = await this.room.storage.get<string>(uidKey(normalized));
+      const phone = await this.ctx.storage.get<string>(uidKey(normalized));
       if (phone) {
-        user = (await this.room.storage.get<SenderProfile>(userKey(phone))) ?? null;
+        user = (await this.ctx.storage.get<SenderProfile>(userKey(phone))) ?? null;
       }
     }
 
@@ -1227,20 +1116,21 @@ export default class ChitChatServer implements Party.Server {
     }
   }
 
-  /** Track which phones this connection wants presence updates for, and
-   *  reply with the current state for each. */
   private async handlePresenceSubscribe(
     env: Extract<Envelope, { kind: "presenceSubscribe" }>,
-    sender: Party.Connection,
+    sender: WebSocket,
   ): Promise<void> {
-    const set = new Set(env.phones);
-    this.presenceSubs.set(sender.id, set);
+    const attach = (sender.deserializeAttachment() as WsAttachment | null) ?? null;
+    if (!attach) return;
+    const phones = Array.from(new Set(env.phones));
+    const next: WsAttachment = { ...attach, presenceSubs: phones };
+    sender.serializeAttachment(next);
 
-    for (const phone of set) {
-      const online = this.phoneToConnId.has(phone);
+    for (const phone of phones) {
+      const online = this.ctx.getWebSockets(phoneTag(phone)).length > 0;
       let lastSeen: number | undefined;
       if (!online) {
-        lastSeen = (await this.room.storage.get<number>(lastSeenKey(phone))) ?? undefined;
+        lastSeen = (await this.ctx.storage.get<number>(lastSeenKey(phone))) ?? undefined;
       }
       const snapshot: Envelope = { kind: "presence", phone, online, lastSeen };
       try {
@@ -1251,24 +1141,21 @@ export default class ChitChatServer implements Party.Server {
     }
   }
 
-  /** Push a presence envelope to every connection that has subscribed to
-   *  the phone in question. Cheap enough to walk all subs because the
-   *  connection count is small for a 1:1 chat demo. */
+  /** Push a presence envelope to every WebSocket that has subscribed to
+   *  the phone in question. Iterates every live socket because the
+   *  presence-sub list lives in each ws's attachment. */
   private broadcastPresence(env: Extract<Envelope, { kind: "presence" }>): void {
-    for (const [connId, subs] of this.presenceSubs) {
-      if (!subs.has(env.phone)) continue;
-      const conn = this.room.getConnection(connId);
-      if (!conn) continue;
+    for (const ws of this.ctx.getWebSockets()) {
+      const attach = (ws.deserializeAttachment() as WsAttachment | null) ?? null;
+      if (!attach || !attach.presenceSubs.includes(env.phone)) continue;
       try {
-        conn.send(JSON.stringify(env));
+        ws.send(JSON.stringify(env));
       } catch {
         // swallow — connection probably about to close
       }
     }
   }
 }
-
-ChitChatServer satisfies Party.Worker;
 
 /* ────────────────────────────────────────────────────────────────────── */
 
@@ -1283,8 +1170,6 @@ function json(body: unknown, status = 200, extraHeaders: HeadersInit = {}): Resp
   });
 }
 
-/** Generate a short url-safe random id (lowercase alphanumeric).
- *  Used for fresh attachment ids server-side. */
 function randomId(len: number): string {
   const bytes = new Uint8Array(len);
   crypto.getRandomValues(bytes);
@@ -1294,8 +1179,6 @@ function randomId(len: number): string {
   return out;
 }
 
-/** Parse a query-param integer, clamp into [min, max], fall back to
- *  ``fallback`` for missing / non-numeric values. */
 function clampInt(raw: string | null, fallback: number, min: number, max: number): number {
   if (!raw) return fallback;
   const n = Number(raw);
