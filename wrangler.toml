@@ -10,7 +10,7 @@
 # (``scripts/deploy.sh``) pushes them automatically from
 # ``.env.deploy.local``.
 
-name = "chitchat"
+name = "chit-chat"
 main = "party/server.ts"
 compatibility_date = "2024-09-23"
 
