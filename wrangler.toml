@@ -1,0 +1,32 @@
+# Wrangler configuration for D1 migration tooling.
+#
+# This file is NOT used at runtime — PartyKit's own ``partykit.json`` is
+# the runtime source of truth for bindings. We keep ``wrangler.toml``
+# *only* so the ``wrangler d1 migrations`` CLI works against our local
+# and production D1 instances.
+#
+# Setup once (you, on your machine, one-time):
+#
+#   1.  npm install -D wrangler
+#   2.  npx wrangler login
+#   3.  npx wrangler d1 create chitchat-db
+#       → copy the returned ``database_id`` into THIS file AND into
+#         partykit.json
+#   4.  npx wrangler d1 migrations apply chitchat-db --local
+#       (applies migrations to the local SQLite under .wrangler/state/)
+#   5.  npx wrangler d1 migrations apply chitchat-db --remote
+#       (applies migrations to production D1 — run before ``partykit deploy``)
+#
+name = "chitchat"
+main = "party/server.ts"
+compatibility_date = "2024-09-23"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "chitchat-db"
+database_id = "REPLACE_WITH_REAL_ID_FROM_WRANGLER"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "chitchat-attachments"
